@@ -48,7 +48,7 @@ FORMAT_VERSION = 1
 #   data.dir                       where the stored episodes are read (hashes are checked instead)
 #   device, experiment.torch_threads
 #                                  where the evaluation runs
-#   experiment.seeds, .policy_set, .out_dir, .save_checkpoints, .checkpoint_dir
+#   experiment.seeds, .policy_set, .out_dir, .save_checkpoints, .checkpoint_dir, .map_plots
 #                                  which jobs and where the files go
 #   validation.known_pinned        the gate's acknowledgement list
 EVAL_ONLY_KEYS: Tuple[str, ...] = (
@@ -58,7 +58,7 @@ EVAL_ONLY_KEYS: Tuple[str, ...] = (
     "own_config.provisions_view",
     "device", "experiment.torch_threads",
     "experiment.seeds", "experiment.policy_set", "experiment.out_dir",
-    "experiment.save_checkpoints", "experiment.checkpoint_dir",
+    "experiment.save_checkpoints", "experiment.checkpoint_dir", "experiment.map_plots",
     "validation.known_pinned",
 )
 

@@ -370,6 +370,13 @@ experiment:
   save_checkpoints: true
   # "<results>" stands for this run's out_dir. Copy this folder off the server with the results.
   checkpoint_dir: "<results>/checkpoints"
+  # Map plots and result figures (v4, 19 Nov 2026; lagging point L61). true: during the test evaluation an
+  # observe-only recorder saves map data of one representative episode per layout (uniform, clustered, grid,
+  # corridor) to <results>/map_data/, and right after the result files the program draws four map types into
+  # <results>/maps/ and six result figures into <results>/figures/. The recorder reads the environment, copies
+  # arrays and draws no random number, so no result changes. Needs matplotlib; without it one line is printed
+  # and the run finishes with all CSV files. Off with --no-plots. Evaluation-only key (EVAL_ONLY_KEYS).
+  map_plots: true
   torch_threads: 4
   # Points on the long-term trajectory written to timeseries.csv. Metrics there
   # are cumulative to the end of each bin, so bin k reads as "the value up to

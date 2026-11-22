@@ -68,6 +68,8 @@ def parse_args():
     p.add_argument("--device", default=None)
     p.add_argument("--out-dir", default=None)
     p.add_argument("--smoke", action="store_true")
+    p.add_argument("--no-plots", action="store_true",
+                   help="do not record map data or draw the maps and result figures (experiment.map_plots=false)")
     p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE")
     return p.parse_args()
 
@@ -80,6 +82,7 @@ def build_cfg(a):
     if a.train_steps is not None: cfg["experiment"]["train_steps"] = int(a.train_steps)
     if a.seeds is not None: cfg["experiment"]["seeds"] = list(a.seeds)
     if a.out_dir: cfg["experiment"]["out_dir"] = a.out_dir
+    if a.no_plots: cfg["experiment"]["map_plots"] = False
     if a.smoke:
         cfg["experiment"].update({"train_steps": 400, "seeds": [0], "val_episodes": 1, "test_episodes": 2})
         cfg["ppo"].update({"rollout_steps": 128, "minibatch_size": 32})
@@ -131,20 +134,21 @@ def write_result_set(cfg, rows: List[Dict], out: Path):
     return summary
 
 
-def _one(cfg, spec, seed, splits, steps, show=True, log=print, par=False, ckpt=None):
+def _one(cfg, spec, seed, splits, steps, show=True, log=print, par=False, ckpt=None, maps=None):
     try:
         return run_variant(cfg, spec, seed, splits, steps, log=log, show_progress=show, parallel=par,
-                           checkpoint_dir=ckpt)
+                           checkpoint_dir=ckpt, maps_dir=maps)
     except Exception as e:
         print(f"  {spec.name:<38} seed={seed} FAILED: {type(e).__name__}: {e}")
         return {"model": spec.name, "family": spec.family, "seed": seed,
                 "status": f"{type(e).__name__}: {e}"}
 
 
-def _worker(cfg, spec, seed, splits, steps, threads, ckpt=None):
+def _worker(cfg, spec, seed, splits, steps, threads, ckpt=None, maps=None):
     import torch as t
     t.set_num_threads(max(1, int(threads)))
-    return _one(cfg, spec, seed, splits, steps, show=True, log=lambda *a, **k: None, par=True, ckpt=ckpt)
+    return _one(cfg, spec, seed, splits, steps, show=True, log=lambda *a, **k: None, par=True, ckpt=ckpt,
+                maps=maps)
 
 
 def main() -> int:
@@ -182,6 +186,13 @@ def main() -> int:
     if ckpt is not None:
         ckpt.mkdir(parents=True, exist_ok=True)
         print(f"checkpoints -> {ckpt}/")
+    # v4: map data of the representative test episodes are recorded during evaluation (observe-only), the
+    # maps and result figures are drawn after the result files (evaluation/mapplots.py, resultfigs.py)
+    plots_on = bool(getattr(cfg.experiment, "map_plots", True))
+    maps = out / "map_data" if plots_on else None
+    if maps is not None and maps.is_dir():
+        for old in maps.glob("*.npz"):          # leftovers of an earlier run in this folder
+            old.unlink()
     jobs = [(s, sd) for sd in seeds for s in specs]
     workers = max(1, int(a.workers))
     print(f"{len(specs)} models x {len(seeds)} seeds = {len(jobs)} runs | {steps} train steps "
@@ -190,13 +201,13 @@ def main() -> int:
 
     if workers == 1:
         for spec, sd in jobs:
-            rows.append(_one(cfg, spec, sd, splits, steps, ckpt=ckpt))
+            rows.append(_one(cfg, spec, sd, splits, steps, ckpt=ckpt, maps=maps))
     else:
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor, as_completed
         per = max(1, torch.get_num_threads() // workers) if device.type == "cpu" else 1
         with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
-            futs = {pool.submit(_worker, cfg, s, sd, splits, steps, per, ckpt): (s, sd) for s, sd in jobs}
+            futs = {pool.submit(_worker, cfg, s, sd, splits, steps, per, ckpt, maps): (s, sd) for s, sd in jobs}
             for i, f in enumerate(as_completed(futs), 1):
                 spec, sd = futs[f]; r = f.result(); rows.append(r)
                 st = f"test_reward={r['test_reward_mean']:+.4f}" if "test_reward_mean" in r else r.get("status", "?")
@@ -205,6 +216,9 @@ def main() -> int:
     summary = write_result_set(cfg, rows, out)
     if summary is None:
         print("every run failed"); return 1
+    if plots_on:
+        from evaluation.mapplots import plot_all
+        plot_all(out)          # never raises; a missing matplotlib prints one line
 
     print("\n" + "=" * 140)
     print(f"{'model':<40}" + "".join(f"{h[1]:>11}" for h in HEADLINE))
@@ -231,6 +245,8 @@ def main() -> int:
             print(f"{tag}{row['model']:<39}{base:>11.4f}" + cells)
 
     print(f"\n{(time.time()-t0)/60:.1f} min -> {out}/")
+    if plots_on:
+        print(f"maps and figures -> {out}/maps/  {out}/figures/  (map data: {out}/map_data/)")
     return 0
 
 

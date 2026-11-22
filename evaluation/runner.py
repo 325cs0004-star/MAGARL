@@ -106,7 +106,7 @@ TRAJECTORY = ("reward_mean", "acceptance_ratio", "cpu_utilization",
 
 
 def evaluate(policy_fn, env: EpisodeIoTEnv, episodes: int, progress=None,
-             bins: int = 10) -> tuple[Dict[str, float], List[Dict[str, float]]]:
+             bins: int = 10, observer=None) -> tuple[Dict[str, float], List[Dict[str, float]]]:
     """Evaluate over the first `episodes` of the env's split, in order.
 
     Deterministic ordering matters: every model is scored on exactly the same
@@ -116,6 +116,10 @@ def evaluate(policy_fn, env: EpisodeIoTEnv, episodes: int, progress=None,
     Returns (episode-mean metrics, long-term trajectory). The trajectory holds
     `bins` points; each is cumulative from the start of the episode to that
     point, averaged over episodes.
+
+    `observer` (v4, evaluation/mapplots.py): optional, observe-only. It is called after each reset, around
+    each step and after each episode, reads the environment and copies arrays; it draws no random number
+    and changes nothing, so the returned metrics are identical with and without it.
     """
     rows: List[Dict[str, float]] = []
     bins = max(1, int(bins))
@@ -128,13 +132,20 @@ def evaluate(policy_fn, env: EpisodeIoTEnv, episodes: int, progress=None,
             progress(ep, int(episodes), "evaluating")
         obs = env.reset(episode_index=ep)
         placement = str(getattr(env.ep, "placement", "unknown"))
+        if observer is not None:
+            observer.begin(env, ep)
         if hasattr(policy_fn, "reset_history"):
             policy_fn.reset_history()
         done = False
         step_rewards: List[float] = []
         acc: Dict[str, List[float]] = {}
         while not done:
-            obs, reward, done, info = env.step(policy_fn(obs))
+            act = policy_fn(obs)
+            if observer is not None:
+                observer.pre(env)
+            obs, reward, done, info = env.step(act)
+            if observer is not None:
+                observer.post(env, act, info)
             step_rewards.append(reward)
             for k, v in info.items():
                 if isinstance(v, (int, float)):
@@ -173,6 +184,8 @@ def evaluate(policy_fn, env: EpisodeIoTEnv, episodes: int, progress=None,
         acceptedv = np.asarray(acc.get("accepted", [0.0]), dtype=float)
         busy = idle < 0.5
         summary = env.episode_summary()
+        if observer is not None:
+            observer.end(env)
         flags = acc.get("accepted", [])
         pick = lambda k: [v for v, a in zip(acc.get(k, []), flags) if a > 0.5]
         handoffs = acc.get("is_handoff", [])
@@ -261,7 +274,7 @@ def evaluate(policy_fn, env: EpisodeIoTEnv, episodes: int, progress=None,
 
 # --------------------------------------------------------------------- driver
 def score_policy(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[EpisodeSpec]], fn: Callable,
-                 val_env, test_env, bar=None):
+                 val_env, test_env, bar=None, observer=None):
     """Every evaluation of one policy: validation, test, the held-out sizes and the provisions view.
     Shared by the training run and by the replay of a checkpoint (evaluation/replay.py), so the two
     cannot differ in what they score. Returns (val, test, curve, transfer, provisions)."""
@@ -270,7 +283,8 @@ def score_policy(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[Episode
     bins = int(getattr(cfg.experiment, "timeseries_bins", 10))
     cb = (lambda phase: bar.as_callback(phase)) if bar is not None else (lambda phase: None)
     val, _ = evaluate(fn, val_env, n_val, progress=cb("validating"), bins=bins)
-    test, curve = evaluate(fn, test_env, n_test, progress=cb("testing"), bins=bins)
+    # v4: the map recorder sees the main (test) view only
+    test, curve = evaluate(fn, test_env, n_test, progress=cb("testing"), bins=bins, observer=observer)
 
     # Scalability: score the trained policy on node counts it never saw. Env and
     # agent are both size-agnostic at inference, so this needs no retraining --
@@ -340,12 +354,15 @@ def agent_policy(agent) -> Callable:
 
 def run_variant(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[EpisodeSpec]],
                 train_steps: int, log=print, show_progress: bool = True,
-                parallel: bool = False, checkpoint_dir=None) -> Dict[str, Any]:
+                parallel: bool = False, checkpoint_dir=None, maps_dir=None) -> Dict[str, Any]:
     """Train (or set up the rule), score, and return the result row.
 
     `checkpoint_dir` (v3): when given, the trained agent is saved there after training and before
     any evaluation (evaluation/checkpoints.py); a rule gets a sidecar only. None saves nothing.
-    Saving draws no random number and changes no result."""
+    Saving draws no random number and changes no result.
+
+    `maps_dir` (v4): when given, an observe-only MapRecorder writes the map data of the representative
+    test episodes there (evaluation/mapplots.py); None records nothing. No result changes."""
     device = resolve_device(str(cfg.device))
     torch.manual_seed(seed)
     if device.type == "cuda":
@@ -357,6 +374,14 @@ def run_variant(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[EpisodeS
     val_env = make_env(cfg, spec, splits["val"], seed=seed + 20_000)
     test_env = make_env(cfg, spec, splits["test"], seed=seed + 30_000)
 
+    rec = None
+    if maps_dir is not None:
+        try:
+            from evaluation.mapplots import make_recorder
+            rec = make_recorder(cfg, spec, seed, splits, maps_dir)
+        except Exception as exc:                       # noqa: BLE001 - recording never fails a run
+            print(f"  map recording off for {spec.name} seed {seed}: {type(exc).__name__}: {exc}")
+
     bar = Progress(f"{spec.name} | seed {seed}", max(1, train_steps), enabled=show_progress,
                    force_lines=parallel, log_interval=30.0 if parallel else 15.0)
 
@@ -366,7 +391,7 @@ def run_variant(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[EpisodeS
         if checkpoint_dir is not None:
             save_checkpoint(checkpoint_dir, cfg, spec, seed, None, trained_steps)
         val, test, curve, transfer, provisions = score_policy(cfg, spec, seed, splits, fn,
-                                                              val_env, test_env, bar=None)
+                                                              val_env, test_env, bar=None, observer=rec)
     else:
         agent = make_agent(cfg, spec, device)
         train_env = make_env(cfg, spec, splits["train"], seed=seed)
@@ -377,7 +402,7 @@ def run_variant(cfg, spec: ModelSpec, seed: int, splits: Dict[str, List[EpisodeS
             save_checkpoint(checkpoint_dir, cfg, spec, seed, agent, trained_steps)
         fn = agent_policy(agent)
         val, test, curve, transfer, provisions = score_policy(cfg, spec, seed, splits, fn,
-                                                              val_env, test_env, bar=bar)
+                                                              val_env, test_env, bar=bar, observer=rec)
 
     bar.clear()
     row = result_row(cfg, spec, seed, trained_steps, started, val, test, curve, transfer, provisions)

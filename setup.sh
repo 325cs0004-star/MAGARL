@@ -65,7 +65,7 @@ if [[ -n "$TORCH_INDEX" ]]; then
     || die "CUDA torch install failed. Retry with: ./setup.sh --cpu"
 fi
 "$VPY" -m pip install --quiet -r requirements.txt
-echo "  numpy, torch, PyYAML installed"
+echo "  numpy, torch, PyYAML, matplotlib (map plots and result figures) installed"
 
 # ---------------------------------------------------------------- verify ----
 say "Verify"

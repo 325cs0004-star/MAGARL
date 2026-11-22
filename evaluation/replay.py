@@ -30,12 +30,19 @@ from evaluation.checkpoints import (CheckpointError, EVAL_ONLY_KEYS, check_datas
 from evaluation.registry import all_specs
 from evaluation.runner import (agent_policy, make_agent, make_env, result_row, rule_policy,
                                score_policy)
+from evaluation.mapplots import plot_all
 from models.spec import ModelSpec
 
 # Keys outside the training view that do not change what an evaluation computes.
 _BOOKKEEPING = ("experiment.seeds", "experiment.policy_set", "experiment.out_dir",
-                "experiment.save_checkpoints", "experiment.checkpoint_dir",
+                "experiment.save_checkpoints", "experiment.checkpoint_dir", "experiment.map_plots",
                 "experiment.torch_threads", "device", "data.dir", "validation.known_pinned")
+
+
+def map_plots_on(cfg) -> bool:
+    """experiment.map_plots (v4, default true): record map data during evaluation and draw the maps
+    and result figures after the result files. Evaluation-only: it changes no number."""
+    return bool(getattr(cfg.experiment, "map_plots", True))
 
 
 def _spec_for(cfg, side: Dict[str, Any]) -> ModelSpec:
@@ -47,7 +54,7 @@ def _spec_for(cfg, side: Dict[str, Any]) -> ModelSpec:
 
 
 def replay_variant(cfg, spec: ModelSpec, seed: int, splits, side: Dict[str, Any], pt_path,
-                   log=print) -> Dict[str, Any]:
+                   log=print, maps_dir=None) -> Dict[str, Any]:
     """The result row of one saved policy under the current evaluation switches."""
     device = resolve_device(str(cfg.device))
     torch.manual_seed(seed)
@@ -64,7 +71,15 @@ def replay_variant(cfg, spec: ModelSpec, seed: int, splits, side: Dict[str, Any]
         agent = make_agent(cfg, spec, device)
         load_checkpoint(pt_path, side, agent)
         fn = agent_policy(agent)
-    val, test, curve, transfer, provisions = score_policy(cfg, spec, seed, splits, fn, val_env, test_env)
+    rec = None
+    if maps_dir is not None:
+        try:
+            from evaluation.mapplots import make_recorder
+            rec = make_recorder(cfg, spec, seed, splits, maps_dir)
+        except Exception as exc:                       # noqa: BLE001
+            print(f"  map recording off for {spec.name} seed {seed}: {type(exc).__name__}: {exc}")
+    val, test, curve, transfer, provisions = score_policy(cfg, spec, seed, splits, fn, val_env, test_env,
+                                                          observer=rec)
     row = result_row(cfg, spec, seed, int(side["train_steps"]), started,
                      val, test, curve, transfer, provisions)
     log(f"  {spec.name:<38} seed={seed} replay test_reward={test['reward_mean']:+.4f} "
@@ -145,6 +160,7 @@ def run_replay(cfg, ckpt_dirs: Sequence, out_dir, splits: Dict[str, list], seeds
     out = Path(out_dir)
     jobs_dir = out / "replay_jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
+    maps_dir = (out / "map_data") if map_plots_on(cfg) else None
     rows: List[Dict[str, Any]] = []
     for i, (spec, seed, pt, side) in enumerate(plan, 1):
         job = jobs_dir / pt.with_suffix(".json").name
@@ -160,7 +176,7 @@ def run_replay(cfg, ckpt_dirs: Sequence, out_dir, splits: Dict[str, list], seeds
                 row = None
         if row is None:
             try:
-                row = replay_variant(cfg, spec, seed, splits, side, pt, log=log)
+                row = replay_variant(cfg, spec, seed, splits, side, pt, log=log, maps_dir=maps_dir)
                 tmp = job.with_name(job.name + f".tmp{os.getpid()}")
                 tmp.write_text(json.dumps({"key": key, "row": {k: v for k, v in row.items() if k != "_timeseries"},
                                            "timeseries": row["_timeseries"],
@@ -171,4 +187,7 @@ def run_replay(cfg, ckpt_dirs: Sequence, out_dir, splits: Dict[str, list], seeds
                 row = {"model": spec.name, "family": spec.family, "seed": seed,
                        "status": f"{type(exc).__name__}: {exc}"}
         rows.append(row)
-    return write_result_set(cfg, rows, out)
+    summary = write_result_set(cfg, rows, out)
+    if summary is not None and map_plots_on(cfg):
+        plot_all(out)                    # v4: maps and figures with the results, never fails the replay
+    return summary
